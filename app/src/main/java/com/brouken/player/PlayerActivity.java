@@ -57,7 +57,19 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import android.util.Log;
+import android.view.Gravity;
 import androidx.annotation.NonNull;
+import com.brouken.player.autosync.AudioPreSync;
+import com.brouken.player.autosync.SyncedSubtitleOverlay;
+import com.brouken.player.autosync.SubtitleAligner;
+import androidx.media3.exoplayer.audio.AudioCapabilities;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import com.brouken.player.autosync.AutoSyncController;
+import com.brouken.player.autosync.SpeechTapAudioSink;
+import com.brouken.player.autosync.SpeechTracker;
+import java.io.File;
 import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.AppCompatDelegate;
 import androidx.coordinatorlayout.widget.CoordinatorLayout;
@@ -305,7 +317,11 @@ public class PlayerActivity extends Activity {
                 }
 
                 if (apiSubs.isEmpty()) {
-                    searchSubtitles();
+                    if (StremioSubtitleFetcher.isStremioStream(uri)) {
+                        new StremioSubtitleFetcher(this, uri).start();
+                    } else {
+                        searchSubtitles();
+                    }
                 }
 
                 if (bundle != null) {
@@ -320,6 +336,10 @@ public class PlayerActivity extends Activity {
         }
 
         coordinatorLayout = findViewById(R.id.coordinatorLayout);
+        if (StremioSubtitleFetcher.isStremioStream(mPrefs.mediaUri) && apiSubs.isEmpty()) {
+            beginHold();
+            startPreSyncReading();
+        }
         mAudioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         playerView = findViewById(R.id.video_view);
         exoPlayPause = findViewById(R.id.exo_play_pause);
@@ -660,7 +680,9 @@ public class PlayerActivity extends Activity {
                 }
 
                 if (controllerVisible && playerView.isControllerFullyVisible()) {
-                    if (mPrefs.firstRun) {
+                    // Onboarding overlay disabled: on a TV launched from Stremio it covers the video
+                    // and cannot be dismissed with the remote.
+                    if (mPrefs.firstRun && !isTvBox && !apiAccess) {
                         TapTargetView.showFor(PlayerActivity.this,
                                 TapTarget.forView(buttonOpen, getString(R.string.onboarding_open_title), getString(R.string.onboarding_open_description))
                                         .outerCircleColor(R.color.green)
@@ -792,6 +814,404 @@ public class PlayerActivity extends Activity {
         super.finish();
     }
 
+    /** Labels of the subtitles downloaded by StremioSubtitleFetcher (to tell them from embedded tracks). */
+    final java.util.Set<String> stremioSubLabels = new java.util.HashSet<>();
+    /** Pick a subtitle once the downloaded subtitles show up as tracks. */
+    boolean stremioPickPending;
+    /** If set, the next pick selects the subtitle with this label. */
+    String stremioPickLabel;
+
+    /** Audio tap for automatic subtitle sync (Stremio videos only). */
+    final SpeechTracker speechTracker = new SpeechTracker();
+    SpeechTapAudioSink speechTapSink;
+    AutoSyncController autoSync;
+    private int autoSyncStartRetries;
+    /** Timing already applied before playback, handed to the live controller. */
+    private SubtitleAligner.Result autoSyncSeed;
+    private long autoSyncSeedFromMs;
+    /** The downloaded subtitle as fetched. */
+    private String originalSubtitlePath;
+    /** Draws the downloaded subtitle with a timing that can change live. */
+    SyncedSubtitleOverlay syncedSubtitles;
+
+    /** Creates the live-timed renderer for the downloaded subtitle, on top of the player's own. */
+    private void createSyncedSubtitles(String path) {
+        if (syncedSubtitles != null) {
+            syncedSubtitles.release();
+            ViewGroup parent = (ViewGroup) syncedSubtitles.getView().getParent();
+            if (parent != null) parent.removeView(syncedSubtitles.getView());
+            syncedSubtitles = null;
+        }
+        SubtitleView exoView = playerView.getSubtitleView();
+        if (path == null || exoView == null || !(exoView.getParent() instanceof ViewGroup)) return;
+        try {
+            com.brouken.player.autosync.SrtFile srt = com.brouken.player.autosync.SrtFile.read(new File(path));
+            SubtitleView view = new SubtitleView(this);
+            ViewGroup parent = (ViewGroup) exoView.getParent();
+            parent.addView(view, parent.indexOfChild(exoView) + 1, exoView.getLayoutParams());
+            syncedSubtitles = new SyncedSubtitleOverlay(view,
+                    () -> player != null ? player.getCurrentPosition() : -1, srt);
+            updateSubtitleStyle(this);
+            updateSubtitleViewMargin();
+            if (player != null) updateSyncedSubtitleVisibility(player.getCurrentTracks());
+        } catch (Exception e) {
+            Log.e(AutoSyncController.TAG, "overlay failed", e);
+        }
+    }
+
+    /** Our renderer draws the downloaded subtitle; the player's draws everything else (embedded). */
+    void updateSyncedSubtitleVisibility(Tracks tracks) {
+        if (syncedSubtitles == null) return;
+        boolean downloadedSelected = false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_TEXT || !group.isSelected()) continue;
+            Format f = group.getTrackFormat(0);
+            downloadedSelected = f.label != null && stremioSubLabels.contains(f.label);
+        }
+        syncedSubtitles.setActive(downloadedSelected);
+        SubtitleView exoView = playerView.getSubtitleView();
+        if (exoView != null) exoView.setVisibility(downloadedSelected ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    private final AutoSyncController.Host autoSyncHost = new AutoSyncController.Host() {
+        @Override
+        public Player player() {
+            return player;
+        }
+
+        @Override
+        public boolean downloadedSubtitleShown() {
+            return syncedSubtitles != null && syncedSubtitles.isActive();
+        }
+
+        @Override
+        public void applyTiming(SubtitleAligner.Result timing) {
+            if (syncedSubtitles != null) syncedSubtitles.setTiming(timing.scale, timing.offsetMs);
+        }
+
+        @Override
+        public void notifyUser(String message) {
+            Toast.makeText(PlayerActivity.this, message, Toast.LENGTH_SHORT).show();
+        }
+
+        @Override
+        public void hideSubtitle() {
+            if (syncedSubtitles != null) syncedSubtitles.setUnsynced();
+        }
+    };
+
+    // ---- Sync before playback --------------------------------------------------------------------
+    // For Stremio videos playback is held (paused, with a message) until the downloaded subtitle has
+    // been synced against the audio of the next minutes, so it is right from the first line.
+
+    private static final long HOLD_MAX_MS = 10 * 60_000;
+    boolean holdForSync;
+    private static final String SYNC_TEXT = "Sincronizando legenda…\nOK para assistir sem esperar";
+    private boolean wantPlayAfterSync;
+    private TextView syncOverlay;
+    private volatile boolean preSyncCancelled;
+    private final Runnable holdTimeout = () -> {
+        Log.i(AutoSyncController.TAG, "hold timeout");
+        endHold();
+    };
+
+    void beginHold() {
+        holdForSync = true;
+        wantPlayAfterSync = true;
+        if (syncOverlay == null && coordinatorLayout != null) {
+            syncOverlay = new TextView(this);
+            syncOverlay.setText(SYNC_TEXT);
+            syncOverlay.setTextColor(Color.WHITE);
+            syncOverlay.setTextSize(20);
+            syncOverlay.setGravity(Gravity.CENTER);
+            syncOverlay.setPadding(48, 24, 48, 24);
+            syncOverlay.setBackgroundColor(0xAA000000);
+            androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams lp =
+                    new androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.CENTER;
+            coordinatorLayout.addView(syncOverlay, lp);
+        }
+        if (syncOverlay != null) {
+            syncOverlay.setText(SYNC_TEXT);
+            syncOverlay.setVisibility(View.VISIBLE);
+        }
+        if (player != null && player.getPlayWhenReady()) player.setPlayWhenReady(false);
+        if (coordinatorLayout != null) {
+            coordinatorLayout.removeCallbacks(holdTimeout);
+            coordinatorLayout.postDelayed(holdTimeout, HOLD_MAX_MS);
+        }
+    }
+
+    /** Forgets everything about the previous video's subtitle sync. */
+    private void resetStremioSync() {
+        preSyncGeneration++;
+        preSyncStarted = false;
+        preSyncFinished = false;
+        preSyncSubtitles = null;
+        preSyncCues = null;
+        preSyncSrt = null;
+        autoSyncSeed = null;
+        stopAutoSync();
+        if (syncedSubtitles != null) syncedSubtitles.setActive(false);
+        if (speechTracker != null) speechTracker.clear();
+        stremioSubLabels.clear();
+        stremioPickPending = false;
+        holdForSync = false;
+        if (coordinatorLayout != null) coordinatorLayout.removeCallbacks(holdTimeout);
+        if (syncOverlay != null) {
+            syncOverlay.setText(SYNC_TEXT);
+            syncOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    void endHold() {
+        if (!holdForSync) return;
+        holdForSync = false;
+        preSyncCancelled = true;
+        if (coordinatorLayout != null) coordinatorLayout.removeCallbacks(holdTimeout);
+        if (syncOverlay != null) syncOverlay.setVisibility(View.GONE);
+        if (player != null && wantPlayAfterSync) player.play();
+    }
+
+    /** Called when no subtitle could be downloaded: nothing to wait for. */
+    void onStremioSubtitlesFailed() {
+        endHold();
+    }
+
+    // The audio is read from the moment the player opens (in parallel with the subtitle search);
+    // the alignment checks start as soon as the subtitle arrives.
+    private volatile SubtitleAligner.Cues preSyncCues;
+    private volatile com.brouken.player.autosync.SrtFile preSyncSrt;
+    private List<MediaItem.SubtitleConfiguration> preSyncSubtitles;
+    private boolean preSyncStarted;
+    private volatile int preSyncGeneration;
+    private boolean preSyncFinished;
+
+    private void startPreSyncReading() {
+        if (preSyncStarted || mPrefs.mediaUri == null) return;
+        preSyncStarted = true;
+        final int generation = ++preSyncGeneration;
+        final String url = mPrefs.mediaUri.toString();
+        final long startMs = Math.max(0, mPrefs.getPosition());
+        // At the very start there is often no dialogue (intro, titles): look a bit further.
+        final long durationMs = 8 * 60_000; // keeps listening until the match is good enough
+        preSyncCancelled = false;
+        new Thread(() -> {
+            SubtitleAligner.Result result = null;
+            try {
+                long t = android.os.SystemClock.elapsedRealtime();
+                result = AudioPreSync.run(url, startMs, durationMs, 9 * 60_000, null, new AudioPreSync.Cancel() {
+                    @Override
+                    public boolean isCancelled() {
+                        return preSyncCancelled || generation != preSyncGeneration;
+                    }
+
+                    @Override
+                    public SubtitleAligner.Cues cues() {
+                        return preSyncCues;
+                    }
+
+                    @Override
+                    public void progress(int audioSeconds) {
+                        if (audioSeconds % 5 != 0) return;
+                        runOnUiThread(() -> {
+                            if (syncOverlay != null && holdForSync) {
+                                syncOverlay.setText("Sincronizando legenda… " + audioSeconds
+                                        + " s de áudio analisados\nOK para assistir sem esperar");
+                            }
+                        });
+                    }
+                });
+                Log.i(AutoSyncController.TAG, "presync took " + (android.os.SystemClock.elapsedRealtime() - t) + " ms");
+            } catch (Exception e) {
+                Log.w(AutoSyncController.TAG, "presync error: " + e);
+            }
+            final SubtitleAligner.Result r = result;
+            runOnUiThread(() -> {
+                if (generation != preSyncGeneration) return; // belongs to a previous video
+                preSyncFinished = true;
+                if (preSyncSubtitles == null) return; // no subtitle yet: startPreSync finishes the job
+                onPreSyncDone(preSyncSubtitles, preSyncSubtitles.get(0), preSyncSrt, r);
+            });
+        }, "PreSync").start();
+    }
+
+    /** Share of [fromMs, toMs] (subtitle time) covered by cues. */
+    private static double dialogueShare(com.brouken.player.autosync.SrtFile srt, long fromMs, long toMs) {
+        long covered = 0;
+        for (com.brouken.player.autosync.SrtFile.Cue c : srt.cues) {
+            long a = Math.max(fromMs, c.startMs), b = Math.min(toMs, c.endMs);
+            if (b > a) covered += b - a;
+        }
+        return covered / (double) (toMs - fromMs);
+    }
+
+    private void startPreSync(List<MediaItem.SubtitleConfiguration> subtitles) {
+        stopAutoSync();
+        try {
+            com.brouken.player.autosync.SrtFile srt =
+                    com.brouken.player.autosync.SrtFile.read(new File(subtitles.get(0).uri.getPath()));
+            preSyncSubtitles = subtitles;
+            preSyncSrt = srt;
+            preSyncCues = srt.toCues();
+        } catch (Exception e) {
+            Log.w(AutoSyncController.TAG, "presync: cannot read subtitle: " + e);
+            endHold();
+            startAutoSync(subtitles);
+            return;
+        }
+        if (preSyncFinished) {
+            onPreSyncDone(subtitles, subtitles.get(0), preSyncSrt, null);
+        } else {
+            startPreSyncReading();
+        }
+    }
+
+    private void onPreSyncDone(List<MediaItem.SubtitleConfiguration> subtitles, MediaItem.SubtitleConfiguration best,
+                               com.brouken.player.autosync.SrtFile original, SubtitleAligner.Result r) {
+        if (isFinishing()) return;
+        SubtitleAligner.Result applied = null;
+        if (!preSyncCancelled && r != null && original != null && r.confidence >= PRESYNC_MIN_CONFIDENCE) {
+            long change = Math.abs(r.offsetMs) + Math.round(Math.abs(r.scale - 1) * mPrefs.getPosition());
+            autoSyncHost.applyTiming(r);
+            if (change >= 150) {
+                String speed = Math.abs(r.scale - 1) > 1e-6 ? String.format(Locale.ROOT, ", velocidade %.3f", r.scale) : "";
+                Toast.makeText(this, String.format(new Locale("pt", "BR"), "Legenda sincronizada (%+.1f s%s)",
+                        r.offsetMs / 1000.0, speed), Toast.LENGTH_SHORT).show();
+            }
+            applied = r;
+        }
+        autoSyncSeed = applied;
+        autoSyncSeedFromMs = Math.max(0, mPrefs.getPosition());
+        startAutoSync(subtitles);
+        endHold();
+    }
+
+    private static final double PRESYNC_MIN_CONFIDENCE = AudioPreSync.MIN_CONFIDENCE;
+
+    /** Starts syncing the best downloaded subtitle (the first one) to the audio. */
+    private void startAutoSync(List<MediaItem.SubtitleConfiguration> subtitles) {
+        stopAutoSync();
+        if (subtitles.isEmpty()) return;
+        if (speechTapSink == null) {
+            // The audio sink is built when playback starts, which may be after the subtitles arrive.
+            if (autoSyncStartRetries++ < 15 && playerView != null) {
+                playerView.postDelayed(() -> {
+                    if (autoSync == null) startAutoSync(subtitles);
+                }, 2000);
+            } else {
+                Log.i(AutoSyncController.TAG, "not started: no audio tap");
+            }
+            return;
+        }
+        autoSyncStartRetries = 0;
+        MediaItem.SubtitleConfiguration best = subtitles.get(0);
+        try {
+            com.brouken.player.autosync.SrtFile original = com.brouken.player.autosync.SrtFile.read(
+                    new File(originalSubtitlePath != null ? originalSubtitlePath : best.uri.getPath()));
+            autoSync = new AutoSyncController(autoSyncHost, speechTracker, speechTapSink, original);
+            if (autoSyncSeed != null) autoSync.seedApplied(autoSyncSeed, autoSyncSeedFromMs);
+            autoSync.start();
+        } catch (Exception e) {
+            Log.e(AutoSyncController.TAG, "could not start", e);
+        }
+    }
+
+    private void stopAutoSync() {
+        if (autoSync != null) {
+            autoSync.stop();
+            autoSync = null;
+        }
+    }
+
+    /**
+     * Subtitle priority for Stremio videos: an embedded Portuguese track (timed for this exact file),
+     * otherwise the best-ranked downloaded Portuguese subtitle.
+     */
+    void pickStremioSubtitle(Tracks tracks) {
+        TrackGroup embeddedPt = null;
+        TrackGroup bestDownloaded = null;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_TEXT) continue;
+            Format format = group.getTrackFormat(0);
+            boolean downloaded = format.label != null && stremioSubLabels.contains(format.label);
+            boolean portuguese = format.language != null && format.language.toLowerCase(Locale.ROOT).startsWith("pt")
+                    || "por".equalsIgnoreCase(format.language);
+            if (downloaded) {
+                if (bestDownloaded == null && portuguese) bestDownloaded = group.getMediaTrackGroup();
+            } else if (portuguese && embeddedPt == null) {
+                embeddedPt = group.getMediaTrackGroup();
+            }
+        }
+        // Wait until the downloaded subtitles are part of the tracks.
+        if (bestDownloaded == null && embeddedPt == null) return;
+        boolean downloadedLoaded = false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            Format format = group.getTrackFormat(0);
+            if (group.getType() == C.TRACK_TYPE_TEXT && format.label != null && stremioSubLabels.contains(format.label)) {
+                downloadedLoaded = true;
+                break;
+            }
+        }
+        if (!downloadedLoaded) return;
+        stremioPickPending = false;
+        TrackGroup chosen = embeddedPt != null ? embeddedPt : bestDownloaded;
+        if (embeddedPt != null && stremioPickLabel == null) {
+            // An embedded Portuguese subtitle is already in sync: no need to wait.
+            endHold();
+        }
+        if (stremioPickLabel != null) {
+            // After an auto-sync reload: keep the subtitle that was being synced.
+            for (Tracks.Group group : tracks.getGroups()) {
+                if (group.getType() == C.TRACK_TYPE_TEXT && stremioPickLabel.equals(group.getTrackFormat(0).label)) {
+                    chosen = group.getMediaTrackGroup();
+                    break;
+                }
+            }
+            stremioPickLabel = null;
+        }
+        Log.i(StremioSubtitleFetcher.TAG, "selecting " + (embeddedPt != null ? "embedded" : "downloaded") + " subtitle "
+                + chosen.getFormat(0).label);
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(new TrackSelectionOverride(chosen, 0))
+                .build());
+    }
+
+    /** Called on the UI thread when StremioSubtitleFetcher has downloaded subtitles. */
+    void onStremioSubtitles(List<MediaItem.SubtitleConfiguration> subtitles) {
+        apiSubs.clear();
+        apiSubs.addAll(subtitles);
+        stremioSubLabels.clear();
+        for (MediaItem.SubtitleConfiguration subtitle : subtitles) {
+            if (subtitle.label != null) stremioSubLabels.add(subtitle.label);
+        }
+        stremioPickPending = true;
+        autoSyncSeed = null;
+        originalSubtitlePath = subtitles.isEmpty() ? null : subtitles.get(0).uri.getPath();
+        if (subtitles.isEmpty()) {
+            endHold();
+            return;
+        }
+        createSyncedSubtitles(originalSubtitlePath);
+        if (player != null) {
+            player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                    .setIgnoredTextSelectionFlags(0)
+                    .setPreferredTextLanguages(StremioSubtitleFetcher.PREFERRED_TEXT_LANGUAGES)
+                    .build());
+            MediaItem mediaItem = player.getCurrentMediaItem();
+            if (mediaItem != null) {
+                player.setMediaItem(mediaItem.buildUpon().setSubtitleConfigurations(apiSubs).build(), false);
+            }
+        }
+        if (holdForSync) {
+            startPreSync(subtitles);
+        } else {
+            startAutoSync(subtitles);
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -806,7 +1226,23 @@ public class PlayerActivity extends Activity {
                     handleSubtitles(uri);
                 } else {
                     mPrefs.updateMedia(this, uri, type);
-                    searchSubtitles();
+                    if (StremioSubtitleFetcher.isStremioStream(uri)) {
+                        // Another video from Stremio while the player is open: start over.
+                        resetStremioSync();
+                        apiSubs.clear();
+                        Bundle extras = intent.getExtras();
+                        if (extras != null) {
+                            intentReturnResult = extras.getBoolean(API_RETURN_RESULT);
+                            if (extras.containsKey(API_POSITION)) {
+                                mPrefs.updatePosition((long) extras.getInt(API_POSITION));
+                            }
+                        }
+                        beginHold();
+                        startPreSyncReading();
+                        new StremioSubtitleFetcher(this, uri).start();
+                    } else {
+                        searchSubtitles();
+                    }
                 }
                 focusPlay = true;
                 initializePlayer();
@@ -953,6 +1389,17 @@ public class PlayerActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (holdForSync) {
+            int k = event.getKeyCode();
+            if (k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER || k == KeyEvent.KEYCODE_NUMPAD_ENTER
+                    || k == KeyEvent.KEYCODE_MEDIA_PLAY || k == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    Log.i(AutoSyncController.TAG, "hold skipped by user");
+                    endHold();
+                }
+                return true;
+            }
+        }
         if (isScaling) {
             final int keyCode = event.getKeyCode();
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
@@ -1220,17 +1667,49 @@ public class PlayerActivity extends Activity {
                     .setPreferredTextLanguage(locale.getISO3Language())
             );
         }
+        if (StremioSubtitleFetcher.isStremioStream(mPrefs.mediaUri)) {
+            // From Stremio: always show subtitles, preferring Portuguese (embedded or downloaded).
+            trackSelector.setParameters(trackSelector.buildUponParameters()
+                    .setIgnoredTextSelectionFlags(0)
+                    .setPreferredTextLanguages(StremioSubtitleFetcher.PREFERRED_TEXT_LANGUAGES)
+            );
+        }
         // https://github.com/google/ExoPlayer/issues/8571
         DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory()
                 .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS)
                 .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE);
         MediaCodecUtil.setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
-        @SuppressLint("WrongConstant") RenderersFactory renderersFactory = new DefaultRenderersFactory(this)
-                .setExtensionRendererMode(mPrefs.decoderPriority);
+        final boolean tapAudio = StremioSubtitleFetcher.isStremioStream(mPrefs.mediaUri);
+        speechTracker.clear();
+        speechTapSink = null;
+        @SuppressLint("WrongConstant") RenderersFactory renderersFactory = new DefaultRenderersFactory(this) {
+            @Override
+            protected AudioSink buildAudioSink(@NonNull Context context, boolean enableFloatOutput,
+                                               boolean enableAudioTrackPlaybackParams) {
+                if (!tapAudio) {
+                    return super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams);
+                }
+                // Decode to PCM (no passthrough) so the audio can be analysed for subtitle sync.
+                AudioSink sink = new DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                        .build();
+                speechTapSink = new SpeechTapAudioSink(sink, speechTracker);
+                return speechTapSink;
+            }
+        }.setExtensionRendererMode(mPrefs.decoderPriority);
 
         ExoPlayer.Builder playerBuilder = new ExoPlayer.Builder(this, renderersFactory)
                 .setTrackSelector(trackSelector)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(this, extractorsFactory));
+        if (haveMedia && StremioSubtitleFetcher.isStremioStream(mPrefs.mediaUri)) {
+            // Torrent streams often arrive slower than the video plays. Resuming after 2 s of buffer (the
+            // default) makes it stop again every few seconds; wait for a real cushion instead.
+            playerBuilder.setLoadControl(new androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(60_000, 180_000, 2_500, 15_000)
+                    .build());
+        }
 
         if (haveMedia && isNetworkUri) {
             if (mPrefs.mediaUri.getScheme().toLowerCase().startsWith("http")) {
@@ -1417,6 +1896,7 @@ public class PlayerActivity extends Activity {
             if (player.isPlaying() && restorePlayStateAllowed) {
                 restorePlayState = true;
             }
+            stopAutoSync();
             player.removeListener(playerListener);
             player.clearMediaItems();
             player.release();
@@ -1427,6 +1907,33 @@ public class PlayerActivity extends Activity {
     }
 
     private class PlayerListener implements Player.Listener {
+        @Override
+        public void onPositionDiscontinuity(@NonNull Player.PositionInfo oldPosition, @NonNull Player.PositionInfo newPosition,
+                                            int reason) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK && autoSync != null) {
+                autoSync.onSeek(newPosition.positionMs);
+            }
+        }
+
+        @Override
+        public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            if (holdForSync && playWhenReady) {
+                // Hold playback until the subtitle is synced; play afterwards.
+                wantPlayAfterSync = true;
+                playerView.post(() -> {
+                    if (holdForSync && player != null) player.setPlayWhenReady(false);
+                });
+            }
+        }
+
+        @Override
+        public void onTracksChanged(@NonNull Tracks tracks) {
+            if (stremioPickPending) {
+                pickStremioSubtitle(tracks);
+            }
+            updateSyncedSubtitleVisibility(tracks);
+        }
+
         @Override
         public void onAudioSessionIdChanged(int audioSessionId) {
             try {
@@ -1474,6 +1981,10 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
+            if (autoSync != null || holdForSync) {
+                Log.i(AutoSyncController.TAG, "playback state " + state + " at " + player.getCurrentPosition() / 1000
+                        + "s, buffered ahead " + (player.getBufferedPosition() - player.getCurrentPosition()) / 1000 + "s");
+            }
             boolean isNearEnd = false;
             final long duration = player.getDuration();
             if (duration != C.TIME_UNSET) {
@@ -1812,6 +2323,7 @@ public class PlayerActivity extends Activity {
             }
 
             subtitleView.setFractionalTextSize(size);
+            if (syncedSubtitles != null) syncedSubtitles.getView().setFractionalTextSize(size);
         }
     }
 
@@ -1846,6 +2358,10 @@ public class PlayerActivity extends Activity {
 
         Utils.setViewParams(playerView.getSubtitleView(), 0, 0, 0, 0,
                 marginHorizontal, marginVertical, marginHorizontal, marginVertical);
+        if (syncedSubtitles != null) {
+            Utils.setViewParams(syncedSubtitles.getView(), 0, 0, 0, 0,
+                    marginHorizontal, marginVertical, marginHorizontal, marginVertical);
+        }
     }
 
     void setSubtitleTextSizePiP() {
@@ -1957,17 +2473,25 @@ public class PlayerActivity extends Activity {
         if (subtitleView != null) {
             final CaptioningManager.CaptionStyle userStyle = captioningManager.getUserStyle();
             final CaptionStyleCompat userStyleCompat = CaptionStyleCompat.createFromCaptionStyle(userStyle);
+            // Fixed style matching the user's Stremio setup (yellow text, black outline, no background)
+            // instead of the TV's system caption style (white on a black box).
             final CaptionStyleCompat captionStyle = new CaptionStyleCompat(
-                    userStyle.hasForegroundColor() ? userStyleCompat.foregroundColor : Color.WHITE,
-                    userStyle.hasBackgroundColor() ? userStyleCompat.backgroundColor : Color.TRANSPARENT,
-                    userStyle.hasWindowColor() ? userStyleCompat.windowColor : Color.TRANSPARENT,
-                    userStyle.hasEdgeType() ? userStyleCompat.edgeType : CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                    userStyle.hasEdgeColor() ? userStyleCompat.edgeColor : Color.BLACK,
+                    Color.YELLOW,
+                    Color.TRANSPARENT,
+                    Color.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                    Color.BLACK,
                     Typeface.create(userStyleCompat.typeface != null ? userStyleCompat.typeface : Typeface.DEFAULT,
                             mPrefs.subtitleStyleBold ? Typeface.BOLD : Typeface.NORMAL));
             subtitleView.setStyle(captionStyle);
             subtitleView.setApplyEmbeddedStyles(mPrefs.subtitleStyleEmbedded);
             subtitleView.setBottomPaddingFraction(SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION * 2f / 3f);
+            if (syncedSubtitles != null) {
+                SubtitleView synced = syncedSubtitles.getView();
+                synced.setStyle(captionStyle);
+                synced.setApplyEmbeddedStyles(true);
+                synced.setBottomPaddingFraction(SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION * 2f / 3f);
+            }
         }
         setSubtitleTextSize();
     }
