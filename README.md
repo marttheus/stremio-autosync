@@ -42,8 +42,9 @@ adb connect <ip-da-tv>:<porta>
 adb install -r app/build/outputs/apk/latestUniversal/debug/*.apk
 ```
 
-Depois, no Stremio da TV: **Configurações → Player → Player padrão → Externo**
-e escolha o Just Player.
+Depois, nas configurações do Stremio, defina o player padrão como **externo** e escolha o
+Just Player. Em algumas TVs a opção não aparece no menu; nesse caso, ela pode ser trocada pelas
+configurações do app via `adb`.
 
 O app usa o mesmo `applicationId` do Just Player (`com.brouken.player`), então substitui a versão oficial, se ela estiver instalada.
 
